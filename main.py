@@ -34,7 +34,7 @@ log=logging.getLogger("uvicorn.error")
 KST=timezone(timedelta(hours=9))
 DB=os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH","/data"),"polls.sqlite3")
 DEFAULT=["참석","불참"]
-HELP=("투표 / 투표 결과 / 투표 취소\n자동투표 시작 / 자동투표 중지\n"
+HELP=("투표 / 투표 현황 / 투표 취소\n자동투표 시작 / 자동투표 중지\n"
       "설정 / 제목 변경 제목 / 선택지 변경 항목1|항목2\n자동발송 시험 / 새 투표\n"
       "시간 변경 09:00 10:30 / 투표 마감\n설정 및 마감은 최초 투표 생성자만 가능합니다.")
 
@@ -93,11 +93,14 @@ def skill(text,mentions=None):
         s["extra"]={"mentions":mentions}
     return s
 
+def user_reply(u,text):
+    return skill("{{#mentions.voter}}님, "+text,{"voter":{"type":"botUserKey","id":u}})
+
 def card(p):
     opts=json.loads(p["opts"])
-    buttons=[{"label":o+" "+p["day"].split("~")[-1][:6],"action":"message","messageText":"선택 %d %s"%(i+1,p["day"])}
+    buttons=[{"label":o,"action":"message","messageText":"선택 %d %s"%(i+1,p["day"])}
              for i,o in enumerate(opts)]
-    buttons.append({"label":"투표 결과","action":"message","messageText":"투표 결과"})
+    buttons.append({"label":"투표 현황","action":"message","messageText":"투표 현황"})
     return {"version":"2.0","template":{"outputs":[{"textCard":{
       "title":p["title"],"description":p["day"].split("~")[0]+" · 마감 "+datetime.fromisoformat(p["deadline"]).strftime("%H:%M")+" (한국시간)\n재투표하면 선택이 변경됩니다.",
       "buttons":buttons,"buttonLayout":"vertical"}}],
@@ -112,7 +115,7 @@ def results(c,p,t,page=1):
         return skill("결과 페이지는 1~%d입니다."%pages)
     selected=rows[(page-1)*15:page*15]
     mentions={}
-    lines=[p["title"]+" 결과",p["day"].split("~")[0]+" · "+("마감" if isclosed(p,t) else "진행 중")]
+    lines=[p["title"]+(" 투표 결과" if isclosed(p,t) else " 투표 현황"),p["day"].split("~")[0]+" · "+("마감" if isclosed(p,t) else "진행 중")]
     for i,o in enumerate(opts):
         names=[]
         for v in selected:
@@ -125,7 +128,7 @@ def results(c,p,t,page=1):
             lines.append(", ".join(names))
     lines.append("총 참여: %d명"%len(rows))
     if pages>1:
-        lines.append("명단 %d/%d · 투표 결과 숫자 로 페이지 조회"%(page,pages))
+        lines.append("명단 %d/%d · 투표 현황 숫자 로 페이지 조회"%(page,pages))
     return skill("\n".join(lines),mentions)
 
 def handle(c,g,u,content,t):
@@ -185,10 +188,10 @@ def handle(c,g,u,content,t):
                 deadline=t+timedelta(hours=1)
             p=freshpoll(c,r,day,deadline,t)
         return results(c,p,t) if isclosed(p,t) else card(p)
-    if cmd.startswith("투표 결과") or cmd=="투표 현황":
+    if cmd.startswith(("투표 결과","투표 현황")):
         if not p:
             return skill("오늘 생성된 투표가 없습니다.")
-        m=re.fullmatch(r"투표 결과\s+(\d+)",cmd)
+        m=re.fullmatch(r"투표 (?:결과|현황)\s+(\d+)",cmd)
         return results(c,p,t,int(m.group(1)) if m else 1)
     if not p:
         return skill("오늘 생성된 투표가 없습니다. 먼저 투표 명령을 사용하세요.")
@@ -214,12 +217,12 @@ def handle(c,g,u,content,t):
         old=c.execute("SELECT choice FROM votes WHERE g=? AND day=? AND u=?",(g,day,u)).fetchone()
         if cmd=="투표 취소":
             c.execute("DELETE FROM votes WHERE g=? AND day=? AND u=?",(g,day,u))
-            return skill("투표를 취소했습니다." if old else "등록된 투표가 없습니다.")
+            return user_reply(u,"투표를 취소했습니다." if old else "등록된 투표가 없습니다.")
         if old and old["choice"]==choice:
-            return skill("이미 "+opts[choice]+"으로 등록되어 있습니다.")
+            return user_reply(u,"이미 "+opts[choice]+"으로 등록되어 있습니다.")
         c.execute("INSERT INTO votes VALUES(?,?,?,?,?) ON CONFLICT(g,day,u) DO UPDATE SET choice=excluded.choice,updated=excluded.updated",
                   (g,day,u,choice,t.isoformat()))
-        return skill("✅ "+opts[choice]+("으로 변경했습니다." if old else "으로 등록했습니다."))
+        return user_reply(u,"✅ "+opts[choice]+("으로 변경했습니다." if old else "으로 등록했습니다."))
     return skill(HELP)
 
 async def send(s,group=None,callback=None):
@@ -343,7 +346,7 @@ async def webhook(request: Request, background_tasks: BackgroundTasks):
 def bot_status():
     with closing(db()) as c:
         c.execute("SELECT 1 FROM rooms LIMIT 1")
-    return {"status":"online","version":"2.3","bot_token_configured":bool(os.getenv("BOT_TOKEN")),
+    return {"status":"online","version":"2.4","bot_token_configured":bool(os.getenv("BOT_TOKEN")),
             "webhook_secret_configured":bool(os.getenv("WEBHOOK_SECRET")),"database":"ready",
             "scheduler_running":not app.state.scheduler.done()}
 
