@@ -23,106 +23,291 @@ async def kakao():
     })
 
 
-# Official group bot: initial integration test.
-import os
-import hmac
-import logging
+# Persistent group polls
+import os, hmac, logging, sqlite3, asyncio, re, json
 from datetime import datetime, timezone, timedelta
+from contextlib import closing
 import httpx
 from fastapi import Request, Response, BackgroundTasks, HTTPException
 
-log = logging.getLogger("uvicorn.error")
-KST = timezone(timedelta(hours=9))
-bot_votes = {}
+log=logging.getLogger("uvicorn.error")
+KST=timezone(timedelta(hours=9))
+DB=os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH","/data"),"polls.sqlite3")
+DEFAULT=["참석","불참"]
+HELP=("투표 / 투표 결과 / 투표 취소\n자동투표 시작 / 자동투표 중지\n"
+      "설정 / 제목 변경 제목 / 선택지 변경 항목1|항목2\n"
+      "시간 변경 09:00 10:30 / 투표 마감\n설정 및 마감은 최초 투표 생성자만 가능합니다.")
 
-def text_output(text):
-    return {"simpleText": {"text": text}}
+def now():
+    return datetime.now(KST)
 
-def poll_output(day):
-    return {"textCard": {
-        "title": "오늘 점심 먹을 사람?",
-        "description": day + "\n아래 버튼으로 투표해 주세요.",
-        "buttons": [
-            {"label": "네", "action": "message", "messageText": "참석 " + day},
-            {"label": "아니오", "action": "message", "messageText": "불참 " + day},
-            {"label": "투표 결과", "action": "message", "messageText": "투표 결과"}
-        ]
-    }}
+def db():
+    c=sqlite3.connect(DB,timeout=5)
+    c.row_factory=sqlite3.Row
+    return c
 
-def tally(ballot):
-    yes = sum(v == "yes" for v in ballot.values())
-    no = sum(v == "no" for v in ballot.values())
-    return f"오늘 투표 결과\n참석: {yes}명\n불참: {no}명\n총 참여: {yes+no}명"
+def init():
+    os.makedirs(os.path.dirname(DB),exist_ok=True)
+    with closing(db()) as c,c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS rooms(g TEXT PRIMARY KEY, owner TEXT NOT NULL,
+          enabled INTEGER DEFAULT 0, title TEXT NOT NULL, opts TEXT NOT NULL,
+          start TEXT DEFAULT '09:00', stop TEXT DEFAULT '10:30');
+        CREATE TABLE IF NOT EXISTS polls(g TEXT, day TEXT, title TEXT, opts TEXT,
+          deadline TEXT, closed INTEGER DEFAULT 0, announced INTEGER DEFAULT 0,
+          final_sent INTEGER DEFAULT 0, PRIMARY KEY(g,day));
+        CREATE TABLE IF NOT EXISTS votes(g TEXT,day TEXT,u TEXT,choice INTEGER,
+          updated TEXT,PRIMARY KEY(g,day,u));
+        """)
 
-async def process_event(data):
-    token = os.getenv("BOT_TOKEN", "")
-    callback = data.get("callbackToken")
-    if not token or not callback:
-        log.warning("Bot token or callback token missing")
-        return
-    content = data.get("content", "")
-    if not isinstance(content, str):
-        content = ""
-    content = content.strip()
-    group = data.get("botGroupKey")
-    user = data.get("botUserKey")
-    day = datetime.now(KST).strftime("%Y-%m-%d")
-    if not group or not user:
-        output = text_output("정기투표봇이 정상 작동 중입니다.")
+def getroom(c,g):
+    return c.execute("SELECT * FROM rooms WHERE g=?",(g,)).fetchone()
+
+def getpoll(c,g,day):
+    return c.execute("SELECT * FROM polls WHERE g=? AND day=?",(g,day)).fetchone()
+
+def newpoll(c,r,day,deadline):
+    c.execute("INSERT OR IGNORE INTO polls(g,day,title,opts,deadline) VALUES(?,?,?,?,?)",
+              (r["g"],day,r["title"],r["opts"],deadline.isoformat()))
+    return getpoll(c,r["g"],day)
+
+def isclosed(p,t):
+    return bool(p["closed"]) or t>=datetime.fromisoformat(p["deadline"])
+
+def skill(text,mentions=None):
+    s={"version":"2.0","template":{"outputs":[{"simpleText":{"text":text}}]}}
+    if mentions:
+        s["extra"]={"mentions":mentions}
+    return s
+
+def card(p):
+    opts=json.loads(p["opts"])
+    buttons=[{"label":o,"action":"message","messageText":"선택 %d %s"%(i+1,p["day"])}
+             for i,o in enumerate(opts)]
+    buttons.append({"label":"투표 결과","action":"message","messageText":"투표 결과"})
+    return {"version":"2.0","template":{"outputs":[{"textCard":{
+      "title":p["title"],"description":p["day"]+" · 마감 "+datetime.fromisoformat(p["deadline"]).strftime("%H:%M")+" (한국시간)\n재투표하면 선택이 변경됩니다.",
+      "buttons":buttons,"buttonLayout":"vertical"}}],
+      "quickReplies":[{"label":"투표 취소","action":"message","messageText":"투표 취소"}]}}
+
+def results(c,p,t,page=1):
+    opts=json.loads(p["opts"])
+    rows=c.execute("SELECT u,choice FROM votes WHERE g=? AND day=? ORDER BY choice,updated,u",(p["g"],p["day"])).fetchall()
+    counts=[sum(v["choice"]==i for v in rows) for i in range(len(opts))]
+    pages=max(1,(len(rows)+14)//15)
+    if not 1<=page<=pages:
+        return skill("결과 페이지는 1~%d입니다."%pages)
+    selected=rows[(page-1)*15:page*15]
+    mentions={}
+    lines=[p["title"]+" 결과",p["day"]+" · "+("마감" if isclosed(p,t) else "진행 중")]
+    for i,o in enumerate(opts):
+        names=[]
+        for v in selected:
+            if v["choice"]==i:
+                k="u"+str(len(mentions)+1)
+                mentions[k]={"type":"botUserKey","id":v["u"]}
+                names.append("{{#mentions."+k+"}}")
+        lines.append("%s: %d명"%(o,counts[i]))
+        if names:
+            lines.append(", ".join(names))
+    lines.append("총 참여: %d명"%len(rows))
+    if pages>1:
+        lines.append("명단 %d/%d · 투표 결과 숫자 로 페이지 조회"%(page,pages))
+    return skill("\n".join(lines),mentions)
+
+def handle(c,g,u,content,t):
+    cmd=re.sub(r"^@\S+\s+","",content.strip()).strip()
+    day=t.date().isoformat()
+    r=getroom(c,g)
+    if not r and cmd in ("투표","자동투표 시작"):
+        c.execute("INSERT OR IGNORE INTO rooms(g,owner,title,opts) VALUES(?,?,?,?)",
+                  (g,u,"오늘 점심 식사 투표",json.dumps(DEFAULT,ensure_ascii=False)))
+        r=getroom(c,g)
+    if not r:
+        return skill("먼저 투표 명령으로 시작해 주세요.")
+    p=getpoll(c,g,day)
+    if cmd in ("도움말","명령어"):
+        return skill(HELP)
+    if cmd=="설정":
+        return skill("제목: %s\n선택지: %s\n자동투표: %s\n월~목 %s~%s (한국시간)\n%s"%
+                     (r["title"]," / ".join(json.loads(r["opts"])),"켜짐" if r["enabled"] else "꺼짐",r["start"],r["stop"],HELP))
+    if cmd in ("자동투표 시작","자동투표 중지","투표 마감") or cmd.startswith(("제목 변경 ","선택지 변경 ","시간 변경 ")):
+        if r["owner"]!=u:
+            return skill("최초 투표 생성자만 설정을 변경할 수 있습니다.")
+        if cmd in ("자동투표 시작","자동투표 중지"):
+            enabled=cmd.endswith("시작")
+            c.execute("UPDATE rooms SET enabled=? WHERE g=?",(int(enabled),g))
+            return skill("자동투표 활성화: 월~목 %s~%s (한국시간)"%(r["start"],r["stop"]) if enabled else "자동투표 중지")
+        if cmd.startswith("제목 변경 "):
+            title=cmd[len("제목 변경 "):].strip()
+            if not 1<=len(title)<=50:
+                return skill("제목은 1~50자로 입력하세요.")
+            c.execute("UPDATE rooms SET title=? WHERE g=?",(title,g))
+            return skill("제목 변경 완료. 다음 투표부터 적용됩니다.")
+        if cmd.startswith("선택지 변경 "):
+            opts=[x.strip() for x in cmd[len("선택지 변경 "):].split("|")]
+            if len(opts)!=2 or len(set(opts))!=2 or any(not 1<=len(x)<=14 for x in opts) or any(x in ("투표","투표 결과","투표 취소","설정","도움말","투표 마감","자동투표 시작","자동투표 중지") for x in opts):
+                return skill("서로 다른 선택지 2개를 각각 1~14자로 입력하세요. 명령어는 제외합니다.")
+            c.execute("UPDATE rooms SET opts=? WHERE g=?",(json.dumps(opts,ensure_ascii=False),g))
+            return skill("선택지 변경 완료. 다음 투표부터 적용됩니다.")
+        if cmd.startswith("시간 변경 "):
+            times=cmd[len("시간 변경 "):].split()
+            if len(times)!=2 or any(not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]",v) for v in times) or times[0]>=times[1]:
+                return skill("시간 변경 09:00 10:30 형식으로 입력하세요.")
+            c.execute("UPDATE rooms SET start=?,stop=? WHERE g=?",(*times,g))
+            return skill("시간 변경 완료. 다음 투표부터 적용됩니다.")
+        if not p:
+            return skill("오늘 생성된 투표가 없습니다.")
+        c.execute("UPDATE polls SET closed=1,final_sent=1 WHERE g=? AND day=?",(g,day))
+        return results(c,getpoll(c,g,day),t)
+    if cmd=="투표":
+        if not p:
+            deadline=datetime.fromisoformat(day+"T"+r["stop"]).replace(tzinfo=KST)
+            if t>=deadline or t.strftime("%H:%M")<r["start"] or t.weekday()>3:
+                deadline=t+timedelta(hours=1)
+            p=newpoll(c,r,day,deadline)
+        return results(c,p,t) if isclosed(p,t) else card(p)
+    if cmd.startswith("투표 결과") or cmd=="투표 현황":
+        if not p:
+            return skill("오늘 생성된 투표가 없습니다.")
+        m=re.fullmatch(r"투표 결과\s+(\d+)",cmd)
+        return results(c,p,t,int(m.group(1)) if m else 1)
+    if not p:
+        return skill("오늘 생성된 투표가 없습니다. 먼저 투표 명령을 사용하세요.")
+    opts=json.loads(p["opts"])
+    choice=None
+    m=re.fullmatch(r"선택 ([12]) (\d{4}-\d{2}-\d{2})",cmd)
+    if m:
+        if m.group(2)!=day:
+            return skill("지난 날짜의 투표입니다.")
+        choice=int(m.group(1))-1
+    elif cmd in opts:
+        choice=opts.index(cmd)
+    elif opts==DEFAULT:
+        for i,aliases in enumerate((("네","예","참석"),("아니오","아니요","불참"))):
+            if cmd in aliases or cmd in [a+" "+day for a in aliases]:
+                choice=i
+    if choice is not None or cmd=="투표 취소":
+        if isclosed(p,t):
+            return skill("이미 마감된 투표입니다.")
+        old=c.execute("SELECT choice FROM votes WHERE g=? AND day=? AND u=?",(g,day,u)).fetchone()
+        if cmd=="투표 취소":
+            c.execute("DELETE FROM votes WHERE g=? AND day=? AND u=?",(g,day,u))
+            return skill("투표를 취소했습니다." if old else "등록된 투표가 없습니다.")
+        if old and old["choice"]==choice:
+            return skill("이미 "+opts[choice]+"으로 등록되어 있습니다.")
+        c.execute("INSERT INTO votes VALUES(?,?,?,?,?) ON CONFLICT(g,day,u) DO UPDATE SET choice=excluded.choice,updated=excluded.updated",
+                  (g,day,u,choice,t.isoformat()))
+        return skill("✅ "+opts[choice]+("으로 변경했습니다." if old else "으로 등록했습니다."))
+    return skill(HELP)
+
+async def send(s,group=None,callback=None):
+    token=os.getenv("BOT_TOKEN","")
+    if not token:
+        return False
+    headers={"Authorization":"KakaoAK "+token}
+    body={"skillResponse":s}
+    endpoint="send_message"
+    if callback:
+        endpoint="callback"
+        headers["X-Bot-Callback-Token"]=callback
     else:
-        ballot = bot_votes.setdefault((group, day), {})
-        if content.endswith("투표 결과"):
-            output = text_output(tally(ballot))
-        elif content.endswith("불참 " + day) or content.endswith("참석 " + day):
-            if user in ballot:
-                output = text_output("이미 투표하셨습니다.\n" + tally(ballot))
-            else:
-                ballot[user] = "no" if content.endswith("불참 " + day) else "yes"
-                output = text_output("투표 완료!\n" + tally(ballot))
-        elif content.endswith("투표"):
-            output = poll_output(day)
-        else:
-            output = text_output("정기투표봇이 정상 작동 중입니다.\n명령어: 투표, 투표 결과")
+        body["botGroupKey"]=group
     try:
         async with httpx.AsyncClient(timeout=8) as client:
-            response = await client.post(
-                "https://kapi.kakao.com/v1/bot/callback",
-                headers={"Authorization": "KakaoAK " + token,
-                         "X-Bot-Callback-Token": callback},
-                json={"skillResponse": {"version": "2.0",
-                      "template": {"outputs": [output]}}}
-            )
-        log.info("Kakao callback HTTP %s", response.status_code)
+            r=await client.post("https://kapi.kakao.com/v1/bot/"+endpoint,headers=headers,json=body)
+        log.info("Kakao %s HTTP %s",endpoint,r.status_code)
+        if not r.is_success:
+            return False
+        d=r.json()
+        return d.get("sendCount",0)>0 and d.get("errorCount",0)==0
     except Exception as exc:
-        log.error("Kakao callback failed: %s", type(exc).__name__)
+        log.warning("Kakao %s failed: %s",endpoint,type(exc).__name__)
+        return False
+
+async def process_event(data):
+    g,u,cb=(data.get(k) for k in ("botGroupKey","botUserKey","callbackToken"))
+    content=data.get("content","")
+    if not all((g,u,cb)) or not isinstance(content,str):
+        return
+    try:
+        with closing(db()) as c,c:
+            c.execute("BEGIN IMMEDIATE")
+            s=handle(c,g,u,content,now())
+        await send(s,callback=cb)
+    except Exception as exc:
+        log.error("Poll event failed: %s",type(exc).__name__)
+
+async def tick():
+    t=now()
+    day=t.date().isoformat()
+    hhmm=t.strftime("%H:%M")
+    with closing(db()) as c:
+        rooms=c.execute("SELECT * FROM rooms WHERE enabled=1").fetchall()
+    for r in rooms:
+        g=r["g"]
+        with closing(db()) as c,c:
+            p=getpoll(c,g,day)
+            if not p and t.weekday()<4 and r["start"]<=hhmm<r["stop"]:
+                p=newpoll(c,r,day,datetime.fromisoformat(day+"T"+r["stop"]).replace(tzinfo=KST))
+            if not p:
+                continue
+            if isclosed(p,t):
+                c.execute("UPDATE polls SET closed=1 WHERE g=? AND day=?",(g,day))
+                s=results(c,p,t) if not p["final_sent"] else None
+                field="final_sent"
+            elif t.weekday()<4 and r["start"]<=hhmm<r["stop"] and not p["announced"]:
+                s=card(p)
+                field="announced"
+            else:
+                s=None
+        if s and await send(s,group=g):
+            with closing(db()) as c,c:
+                c.execute("UPDATE polls SET "+field+"=1 WHERE g=? AND day=?",(g,day))
+
+async def scheduler():
+    while True:
+        try:
+            await tick()
+        except Exception as exc:
+            log.error("Scheduler failed: %s",type(exc).__name__)
+        await asyncio.sleep(60)
+
+@app.on_event("startup")
+async def startup():
+    init()
+    app.state.scheduler=asyncio.create_task(scheduler())
+
+@app.on_event("shutdown")
+async def shutdown():
+    app.state.scheduler.cancel()
+
+def authorized(request):
+    secret=os.getenv("WEBHOOK_SECRET","")
+    return bool(secret) and hmac.compare_digest(request.headers.get("X-Webhook-Secret","").encode(),secret.encode())
 
 @app.post("/webhook")
 async def webhook(request: Request, background_tasks: BackgroundTasks):
-    secret = os.getenv("WEBHOOK_SECRET", "")
-    if not secret or not hmac.compare_digest(
-        request.headers.get("X-Webhook-Secret", "").encode(), secret.encode()
-    ):
+    if not authorized(request):
         raise HTTPException(403)
-    event = await request.json()
-    log.info("Kakao event type: %s", event.get("t"))
-    if event.get("t") == "MESSAGE_CREATE":
-        background_tasks.add_task(process_event, event.get("d", {}))
+    event=await request.json()
+    if event.get("t")=="MESSAGE_CREATE":
+        background_tasks.add_task(process_event,event.get("d",{}))
     return Response(status_code=204)
 
 @app.get("/bot/status")
 def bot_status():
-    return {"status": "online",
-            "bot_token_configured": bool(os.getenv("BOT_TOKEN")),
-            "webhook_secret_configured": bool(os.getenv("WEBHOOK_SECRET"))}
+    with closing(db()) as c:
+        c.execute("SELECT 1 FROM rooms LIMIT 1")
+    return {"status":"online","version":"2.1","bot_token_configured":bool(os.getenv("BOT_TOKEN")),
+            "webhook_secret_configured":bool(os.getenv("WEBHOOK_SECRET")),"database":"ready",
+            "scheduler_running":not app.state.scheduler.done()}
 
 @app.get("/bot/ip")
 async def bot_ip(request: Request):
-    secret = os.getenv("WEBHOOK_SECRET", "")
-    if not secret or not hmac.compare_digest(
-        request.headers.get("X-Webhook-Secret", "").encode(), secret.encode()
-    ):
+    if not authorized(request):
         raise HTTPException(403)
     async with httpx.AsyncClient(timeout=8) as client:
-        response = await client.get("https://api.ipify.org?format=json")
-        response.raise_for_status()
-        return response.json()
+        r=await client.get("https://api.ipify.org?format=json")
+        r.raise_for_status()
+        return r.json()
