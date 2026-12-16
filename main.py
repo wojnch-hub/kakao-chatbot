@@ -58,13 +58,26 @@ def init():
           final_sent INTEGER DEFAULT 0, PRIMARY KEY(g,day));
         CREATE TABLE IF NOT EXISTS votes(g TEXT,day TEXT,u TEXT,choice INTEGER,
           updated TEXT,PRIMARY KEY(g,day,u));
+        CREATE TABLE IF NOT EXISTS poll_runs(g TEXT NOT NULL, schedule TEXT NOT NULL,
+          poll_key TEXT NOT NULL, PRIMARY KEY(g,schedule));
         """)
+        # Legacy date keys are preserved; new polls use unique keys in the same columns.
 
 def getroom(c,g):
     return c.execute("SELECT * FROM rooms WHERE g=?",(g,)).fetchone()
 
 def getpoll(c,g,day):
-    return c.execute("SELECT * FROM polls WHERE g=? AND day=?",(g,day)).fetchone()
+    return c.execute("SELECT * FROM polls WHERE g=? AND (day=? OR day LIKE ?) ORDER BY rowid DESC LIMIT 1",(g,day,day+"~%")).fetchone()
+
+def bykey(c,g,key):
+    return c.execute("SELECT * FROM polls WHERE g=? AND day=?",(g,key)).fetchone()
+
+def freshpoll(c,r,day,deadline,t):
+    key=day+"~"+t.strftime("%H%M%S%f")
+    c.execute("UPDATE polls SET closed=1,final_sent=1 WHERE g=? AND closed=0",(r["g"],))
+    c.execute("INSERT INTO polls(g,day,title,opts,deadline) VALUES(?,?,?,?,?)",
+              (r["g"],key,r["title"],r["opts"],deadline.isoformat()))
+    return bykey(c,r["g"],key)
 
 def newpoll(c,r,day,deadline):
     c.execute("INSERT OR IGNORE INTO polls(g,day,title,opts,deadline) VALUES(?,?,?,?,?)",
@@ -82,11 +95,11 @@ def skill(text,mentions=None):
 
 def card(p):
     opts=json.loads(p["opts"])
-    buttons=[{"label":o,"action":"message","messageText":"선택 %d %s"%(i+1,p["day"])}
+    buttons=[{"label":o+" "+p["day"].split("~")[-1][:6],"action":"message","messageText":"선택 %d %s"%(i+1,p["day"])}
              for i,o in enumerate(opts)]
     buttons.append({"label":"투표 결과","action":"message","messageText":"투표 결과"})
     return {"version":"2.0","template":{"outputs":[{"textCard":{
-      "title":p["title"],"description":p["day"]+" · 마감 "+datetime.fromisoformat(p["deadline"]).strftime("%H:%M")+" (한국시간)\n재투표하면 선택이 변경됩니다.",
+      "title":p["title"],"description":p["day"].split("~")[0]+" · 마감 "+datetime.fromisoformat(p["deadline"]).strftime("%H:%M")+" (한국시간)\n재투표하면 선택이 변경됩니다.",
       "buttons":buttons,"buttonLayout":"vertical"}}],
       "quickReplies":[{"label":"투표 취소","action":"message","messageText":"투표 취소"}]}}
 
@@ -99,7 +112,7 @@ def results(c,p,t,page=1):
         return skill("결과 페이지는 1~%d입니다."%pages)
     selected=rows[(page-1)*15:page*15]
     mentions={}
-    lines=[p["title"]+" 결과",p["day"]+" · "+("마감" if isclosed(p,t) else "진행 중")]
+    lines=[p["title"]+" 결과",p["day"].split("~")[0]+" · "+("마감" if isclosed(p,t) else "진행 중")]
     for i,o in enumerate(opts):
         names=[]
         for v in selected:
@@ -137,9 +150,7 @@ def handle(c,g,u,content,t):
         if cmd=="자동발송 시험":
             return skill("자동발송 API 시험을 요청했습니다.")
         if cmd=="새 투표":
-            c.execute("DELETE FROM votes WHERE g=? AND day=?",(g,day))
-            c.execute("DELETE FROM polls WHERE g=? AND day=?",(g,day))
-            p=newpoll(c,r,day,t+timedelta(hours=1))
+            p=freshpoll(c,r,day,t+timedelta(hours=1),t)
             return card(p)
         if cmd in ("자동투표 시작","자동투표 중지"):
             enabled=cmd.endswith("시작")
@@ -162,21 +173,17 @@ def handle(c,g,u,content,t):
             if len(times)!=2 or any(not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]",v) for v in times) or times[0]>=times[1]:
                 return skill("시간 변경 09:00 10:30 형식으로 입력하세요.")
             c.execute("UPDATE rooms SET start=?,stop=? WHERE g=?",(*times,g))
-            if p and not isclosed(p,t) and not p["announced"]:
-                deadline=datetime.fromisoformat(day+"T"+times[1]).replace(tzinfo=KST)
-                if deadline>t:
-                    c.execute("UPDATE polls SET deadline=? WHERE g=? AND day=?",(deadline.isoformat(),g,day))
-            return skill("시간 변경 완료. 진행 중인 미발송 투표에도 가능한 경우 적용됩니다. 마감된 투표는 새 투표 명령으로 다시 시작하세요.")
+            return skill("시간 변경 완료. 새 예약 시간에 새로운 투표가 자동 생성됩니다.")
         if not p:
             return skill("오늘 생성된 투표가 없습니다.")
-        c.execute("UPDATE polls SET closed=1,final_sent=1 WHERE g=? AND day=?",(g,day))
-        return results(c,getpoll(c,g,day),t)
+        c.execute("UPDATE polls SET closed=1,final_sent=1 WHERE g=? AND day=?",(g,p["day"]))
+        return results(c,bykey(c,g,p["day"]),t)
     if cmd=="투표":
         if not p:
             deadline=datetime.fromisoformat(day+"T"+r["stop"]).replace(tzinfo=KST)
             if t>=deadline or t.strftime("%H:%M")<r["start"] or t.weekday()>3:
                 deadline=t+timedelta(hours=1)
-            p=newpoll(c,r,day,deadline)
+            p=freshpoll(c,r,day,deadline,t)
         return results(c,p,t) if isclosed(p,t) else card(p)
     if cmd.startswith("투표 결과") or cmd=="투표 현황":
         if not p:
@@ -187,11 +194,13 @@ def handle(c,g,u,content,t):
         return skill("오늘 생성된 투표가 없습니다. 먼저 투표 명령을 사용하세요.")
     opts=json.loads(p["opts"])
     choice=None
-    m=re.fullmatch(r"선택 ([12]) (\d{4}-\d{2}-\d{2})",cmd)
+    m=re.fullmatch(r"선택 ([12]) (\d{4}-\d{2}-\d{2}(?:~\d{12})?)",cmd)
     if m:
-        if m.group(2)!=day:
-            return skill("지난 날짜의 투표입니다.")
+        if m.group(2)!=p["day"]:
+            return skill("이전 투표입니다. 최신 투표를 이용해 주세요.")
         choice=int(m.group(1))-1
+    elif any(cmd==o+" "+p["day"].split("~")[-1][:6] for o in opts):
+        choice=next(i for i,o in enumerate(opts) if cmd==o+" "+p["day"].split("~")[-1][:6])
     elif cmd in opts:
         choice=opts.index(cmd)
     elif opts==DEFAULT:
@@ -201,6 +210,7 @@ def handle(c,g,u,content,t):
     if choice is not None or cmd=="투표 취소":
         if isclosed(p,t):
             return skill("이미 마감된 투표입니다.")
+        day=p["day"]
         old=c.execute("SELECT choice FROM votes WHERE g=? AND day=? AND u=?",(g,day,u)).fetchone()
         if cmd=="투표 취소":
             c.execute("DELETE FROM votes WHERE g=? AND day=? AND u=?",(g,day,u))
@@ -266,23 +276,38 @@ async def tick():
     for r in rooms:
         g=r["g"]
         with closing(db()) as c,c:
+            c.execute("BEGIN IMMEDIATE")
+            r=getroom(c,g)
+            if not r or not r["enabled"]:
+                continue
+            # One execution per date and configured start time. Changing start
+            # time creates a separate reservation; changing only stop does not.
+            reservation=day+"T"+r["start"]
+            run=c.execute("SELECT poll_key FROM poll_runs WHERE g=? AND schedule=?",(g,reservation)).fetchone()
+            if t.weekday()<4 and r["start"]<=hhmm<r["stop"] and not run:
+                p=freshpoll(c,r,day,datetime.fromisoformat(day+"T"+r["stop"]).replace(tzinfo=KST),t)
+                c.execute("INSERT INTO poll_runs VALUES(?,?,?)",(g,reservation,p["day"]))
+                log.info("New scheduled poll created")
             p=getpoll(c,g,day)
-            if not p and t.weekday()<4 and r["start"]<=hhmm<r["stop"]:
-                p=newpoll(c,r,day,datetime.fromisoformat(day+"T"+r["stop"]).replace(tzinfo=KST))
             if not p:
                 continue
+            is_auto=c.execute("SELECT 1 FROM poll_runs WHERE g=? AND poll_key=?",(g,p["day"])).fetchone()
+            if not is_auto:
+                continue
             if isclosed(p,t):
-                c.execute("UPDATE polls SET closed=1 WHERE g=? AND day=?",(g,day))
-                s=results(c,p,t) if not p["final_sent"] else None
+                c.execute("UPDATE polls SET closed=1 WHERE g=? AND day=?",(g,p["day"]))
+                msg=results(c,p,t) if not p["final_sent"] else None
                 field="final_sent"
-            elif t.weekday()<4 and r["start"]<=hhmm<r["stop"] and not p["announced"]:
-                s=card(p)
+            elif not p["announced"]:
+                msg=card(p)
                 field="announced"
             else:
-                s=None
-        if s and await send(s,group=g):
+                msg=None
+            key=p["day"]
+        if msg and await send(msg,group=g):
             with closing(db()) as c,c:
-                c.execute("UPDATE polls SET "+field+"=1 WHERE g=? AND day=?",(g,day))
+                c.execute("UPDATE polls SET "+field+"=1 WHERE g=? AND day=?",(g,key))
+            log.info("Scheduled poll %s delivered",field)
 
 async def scheduler():
     while True:
@@ -318,7 +343,7 @@ async def webhook(request: Request, background_tasks: BackgroundTasks):
 def bot_status():
     with closing(db()) as c:
         c.execute("SELECT 1 FROM rooms LIMIT 1")
-    return {"status":"online","version":"2.2","bot_token_configured":bool(os.getenv("BOT_TOKEN")),
+    return {"status":"online","version":"2.3","bot_token_configured":bool(os.getenv("BOT_TOKEN")),
             "webhook_secret_configured":bool(os.getenv("WEBHOOK_SECRET")),"database":"ready",
             "scheduler_running":not app.state.scheduler.done()}
 
