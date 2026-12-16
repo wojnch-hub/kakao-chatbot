@@ -35,7 +35,7 @@ KST=timezone(timedelta(hours=9))
 DB=os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH","/data"),"polls.sqlite3")
 DEFAULT=["참석","불참"]
 HELP=("투표 / 투표 결과 / 투표 취소\n자동투표 시작 / 자동투표 중지\n"
-      "설정 / 제목 변경 제목 / 선택지 변경 항목1|항목2\n"
+      "설정 / 제목 변경 제목 / 선택지 변경 항목1|항목2\n자동발송 시험 / 새 투표\n"
       "시간 변경 09:00 10:30 / 투표 마감\n설정 및 마감은 최초 투표 생성자만 가능합니다.")
 
 def now():
@@ -131,9 +131,16 @@ def handle(c,g,u,content,t):
     if cmd=="설정":
         return skill("제목: %s\n선택지: %s\n자동투표: %s\n월~목 %s~%s (한국시간)\n%s"%
                      (r["title"]," / ".join(json.loads(r["opts"])),"켜짐" if r["enabled"] else "꺼짐",r["start"],r["stop"],HELP))
-    if cmd in ("자동투표 시작","자동투표 중지","투표 마감") or cmd.startswith(("제목 변경 ","선택지 변경 ","시간 변경 ")):
+    if cmd in ("자동투표 시작","자동투표 중지","투표 마감","새 투표","자동발송 시험") or cmd.startswith(("제목 변경 ","선택지 변경 ","시간 변경 ")):
         if r["owner"]!=u:
             return skill("최초 투표 생성자만 설정을 변경할 수 있습니다.")
+        if cmd=="자동발송 시험":
+            return skill("자동발송 API 시험을 요청했습니다.")
+        if cmd=="새 투표":
+            c.execute("DELETE FROM votes WHERE g=? AND day=?",(g,day))
+            c.execute("DELETE FROM polls WHERE g=? AND day=?",(g,day))
+            p=newpoll(c,r,day,t+timedelta(hours=1))
+            return card(p)
         if cmd in ("자동투표 시작","자동투표 중지"):
             enabled=cmd.endswith("시작")
             c.execute("UPDATE rooms SET enabled=? WHERE g=?",(int(enabled),g))
@@ -155,7 +162,11 @@ def handle(c,g,u,content,t):
             if len(times)!=2 or any(not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]",v) for v in times) or times[0]>=times[1]:
                 return skill("시간 변경 09:00 10:30 형식으로 입력하세요.")
             c.execute("UPDATE rooms SET start=?,stop=? WHERE g=?",(*times,g))
-            return skill("시간 변경 완료. 다음 투표부터 적용됩니다.")
+            if p and not isclosed(p,t) and not p["announced"]:
+                deadline=datetime.fromisoformat(day+"T"+times[1]).replace(tzinfo=KST)
+                if deadline>t:
+                    c.execute("UPDATE polls SET deadline=? WHERE g=? AND day=?",(deadline.isoformat(),g,day))
+            return skill("시간 변경 완료. 진행 중인 미발송 투표에도 가능한 경우 적용됩니다. 마감된 투표는 새 투표 명령으로 다시 시작하세요.")
         if not p:
             return skill("오늘 생성된 투표가 없습니다.")
         c.execute("UPDATE polls SET closed=1,final_sent=1 WHERE g=? AND day=?",(g,day))
@@ -235,6 +246,13 @@ async def process_event(data):
             c.execute("BEGIN IMMEDIATE")
             s=handle(c,g,u,content,now())
         await send(s,callback=cb)
+        cmd=re.sub(r"^@\S+\s+","",content.strip()).strip()
+        if cmd=="자동발송 시험":
+            with closing(db()) as c:
+                r=getroom(c,g)
+            if r and r["owner"]==u:
+                ok=await send(skill("✅ 자동발송 API 시험 성공"),group=g)
+                log.info("Direct send test success=%s",ok)
     except Exception as exc:
         log.error("Poll event failed: %s",type(exc).__name__)
 
@@ -244,6 +262,7 @@ async def tick():
     hhmm=t.strftime("%H:%M")
     with closing(db()) as c:
         rooms=c.execute("SELECT * FROM rooms WHERE enabled=1").fetchall()
+    log.info("Scheduler tick KST %s enabled_rooms=%d",t.strftime("%Y-%m-%d %H:%M:%S"),len(rooms))
     for r in rooms:
         g=r["g"]
         with closing(db()) as c,c:
@@ -271,7 +290,7 @@ async def scheduler():
             await tick()
         except Exception as exc:
             log.error("Scheduler failed: %s",type(exc).__name__)
-        await asyncio.sleep(60)
+        await asyncio.sleep(15)
 
 @app.on_event("startup")
 async def startup():
@@ -299,7 +318,7 @@ async def webhook(request: Request, background_tasks: BackgroundTasks):
 def bot_status():
     with closing(db()) as c:
         c.execute("SELECT 1 FROM rooms LIMIT 1")
-    return {"status":"online","version":"2.1","bot_token_configured":bool(os.getenv("BOT_TOKEN")),
+    return {"status":"online","version":"2.2","bot_token_configured":bool(os.getenv("BOT_TOKEN")),
             "webhook_secret_configured":bool(os.getenv("WEBHOOK_SECRET")),"database":"ready",
             "scheduler_running":not app.state.scheduler.done()}
 
