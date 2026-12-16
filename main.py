@@ -28,15 +28,19 @@ import os, hmac, logging, sqlite3, asyncio, re, json
 from datetime import datetime, timezone, timedelta
 from contextlib import closing
 import httpx
+import holidays
+from functools import lru_cache
 from fastapi import Request, Response, BackgroundTasks, HTTPException
 
 log=logging.getLogger("uvicorn.error")
 KST=timezone(timedelta(hours=9))
 DB=os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH","/data"),"polls.sqlite3")
 DEFAULT=["참석","불참"]
+DEFAULT_TITLE="오늘 저녁 식사 투표해주세요~!"
+WEEK="월화수목금토일"
 HELP=("투표 / 투표 현황 / 투표 취소\n자동투표 시작 / 자동투표 중지\n"
       "설정 / 제목 변경 제목 / 선택지 변경 항목1|항목2\n자동발송 시험 / 새 투표\n"
-      "시간 변경 09:00 10:30 / 투표 마감\n설정 및 마감은 최초 투표 생성자만 가능합니다.")
+      "시간 변경 10:00 17:30 / 투표 마감\n요일 변경 월화수목 / 공휴일 제외 / 공휴일 포함\n금요일 공휴일 단축 켜기 / 금요일 공휴일 단축 끄기\n기본값 적용\n설정 및 마감은 최초 투표 생성자만 가능합니다.")
 
 def now():
     return datetime.now(KST)
@@ -52,7 +56,7 @@ def init():
         c.executescript("""
         CREATE TABLE IF NOT EXISTS rooms(g TEXT PRIMARY KEY, owner TEXT NOT NULL,
           enabled INTEGER DEFAULT 0, title TEXT NOT NULL, opts TEXT NOT NULL,
-          start TEXT DEFAULT '09:00', stop TEXT DEFAULT '10:30');
+          start TEXT DEFAULT '10:00', stop TEXT DEFAULT '17:30');
         CREATE TABLE IF NOT EXISTS polls(g TEXT, day TEXT, title TEXT, opts TEXT,
           deadline TEXT, closed INTEGER DEFAULT 0, announced INTEGER DEFAULT 0,
           final_sent INTEGER DEFAULT 0, PRIMARY KEY(g,day));
@@ -61,7 +65,38 @@ def init():
         CREATE TABLE IF NOT EXISTS poll_runs(g TEXT NOT NULL, schedule TEXT NOT NULL,
           poll_key TEXT NOT NULL, PRIMARY KEY(g,schedule));
         """)
-        # Legacy date keys are preserved; new polls use unique keys in the same columns.
+        for table,col,decl in (
+            ("rooms","weekdays","TEXT NOT NULL DEFAULT '0123'"),
+            ("rooms","skip_holidays","INTEGER NOT NULL DEFAULT 1"),
+            ("rooms","short_friday","INTEGER NOT NULL DEFAULT 1"),
+            ("polls","reminded","INTEGER NOT NULL DEFAULT 0"),
+            ("polls","created_at","TEXT"),
+            ("polls","reminder_eligible","INTEGER NOT NULL DEFAULT 0")):
+            if col not in {row["name"] for row in c.execute("PRAGMA table_info("+table+")")}:
+                c.execute("ALTER TABLE "+table+" ADD COLUMN "+col+" "+decl)
+        # Preserve explicitly configured room settings; upgrade untouched defaults.
+        c.execute("UPDATE rooms SET title=? WHERE title=?", (DEFAULT_TITLE,"오늘 점심 식사 투표"))
+        c.execute("UPDATE rooms SET start='10:00',stop='17:30' WHERE start='09:00' AND stop='10:30'")
+
+@lru_cache(maxsize=12)
+def kr_holidays(year):
+    return holidays.country_holidays("KR",years=[year-1,year,year+1],observed=True)
+
+def is_holiday(d):
+    return d in kr_holidays(d.year)
+
+def allowed_day(r,d):
+    if str(d.weekday()) not in r["weekdays"]:
+        return False
+    if not r["skip_holidays"]:
+        return True
+    if is_holiday(d):
+        return False
+    return not (r["short_friday"] and d.weekday()==3 and is_holiday(d+timedelta(days=1)))
+
+def schedule_label(r):
+    days="".join(WEEK[int(i)] for i in r["weekdays"])
+    return days+" "+r["start"]+"~"+r["stop"]+" (한국시간)\n공휴일: "+("제외" if r["skip_holidays"] else "포함")+" / 금요일 공휴일 주 목요일 제외: "+("켜짐" if r["skip_holidays"] and r["short_friday"] else "꺼짐")
 
 def getroom(c,g):
     return c.execute("SELECT * FROM rooms WHERE g=?",(g,)).fetchone()
@@ -75,8 +110,8 @@ def bykey(c,g,key):
 def freshpoll(c,r,day,deadline,t):
     key=day+"~"+t.strftime("%H%M%S%f")
     c.execute("UPDATE polls SET closed=1,final_sent=1 WHERE g=? AND closed=0",(r["g"],))
-    c.execute("INSERT INTO polls(g,day,title,opts,deadline) VALUES(?,?,?,?,?)",
-              (r["g"],key,r["title"],r["opts"],deadline.isoformat()))
+    c.execute("INSERT INTO polls(g,day,title,opts,deadline,created_at,reminder_eligible) VALUES(?,?,?,?,?,?,?)",
+              (r["g"],key,r["title"],r["opts"],deadline.isoformat(),t.isoformat(),int(deadline-t>timedelta(minutes=30))))
     return bykey(c,r["g"],key)
 
 def newpoll(c,r,day,deadline):
@@ -136,8 +171,8 @@ def handle(c,g,u,content,t):
     day=t.date().isoformat()
     r=getroom(c,g)
     if not r and cmd in ("투표","자동투표 시작"):
-        c.execute("INSERT OR IGNORE INTO rooms(g,owner,title,opts) VALUES(?,?,?,?)",
-                  (g,u,"오늘 점심 식사 투표",json.dumps(DEFAULT,ensure_ascii=False)))
+        c.execute("INSERT OR IGNORE INTO rooms(g,owner,title,opts,start,stop) VALUES(?,?,?,?,?,?)",
+                  (g,u,DEFAULT_TITLE,json.dumps(DEFAULT,ensure_ascii=False),"10:00","17:30"))
         r=getroom(c,g)
     if not r:
         return skill("먼저 투표 명령으로 시작해 주세요.")
@@ -145,11 +180,29 @@ def handle(c,g,u,content,t):
     if cmd in ("도움말","명령어"):
         return skill(HELP)
     if cmd=="설정":
-        return skill("제목: %s\n선택지: %s\n자동투표: %s\n월~목 %s~%s (한국시간)\n%s"%
-                     (r["title"]," / ".join(json.loads(r["opts"])),"켜짐" if r["enabled"] else "꺼짐",r["start"],r["stop"],HELP))
-    if cmd in ("자동투표 시작","자동투표 중지","투표 마감","새 투표","자동발송 시험") or cmd.startswith(("제목 변경 ","선택지 변경 ","시간 변경 ")):
+        return skill("제목: %s\n선택지: %s\n자동투표: %s\n%s\n마감 30분 전 알림: 켜짐\n%s"%
+                     (r["title"]," / ".join(json.loads(r["opts"])),"켜짐" if r["enabled"] else "꺼짐",schedule_label(r),HELP))
+    if cmd in ("자동투표 시작","자동투표 중지","투표 마감","새 투표","자동발송 시험","공휴일 제외","공휴일 포함","금요일 공휴일 단축 켜기","금요일 공휴일 단축 끄기","기본값 적용") or cmd.startswith(("제목 변경 ","선택지 변경 ","시간 변경 ","요일 변경 ")):
         if r["owner"]!=u:
             return skill("최초 투표 생성자만 설정을 변경할 수 있습니다.")
+        if cmd=="기본값 적용":
+            c.execute("UPDATE rooms SET title=?,opts=?,start='10:00',stop='17:30',weekdays='0123',skip_holidays=1,short_friday=1 WHERE g=?",(DEFAULT_TITLE,json.dumps(DEFAULT,ensure_ascii=False),g))
+            return skill("기본값 적용 완료. 다음 자동투표부터 반영됩니다.\n"+schedule_label(getroom(c,g)))
+        if cmd.startswith("요일 변경 "):
+            days=re.sub(r"[\s,·]+","",cmd[len("요일 변경 "):])
+            if days=="매일":
+                days=WEEK
+            if not days or any(ch not in WEEK for ch in days):
+                return skill("요일 변경 월화수목 또는 요일 변경 매일 형식으로 입력하세요.")
+            codes="".join(str(i) for i,ch in enumerate(WEEK) if ch in days)
+            c.execute("UPDATE rooms SET weekdays=? WHERE g=?",(codes,g))
+            return skill("요일 변경 완료.\n"+schedule_label(getroom(c,g)))
+        if cmd in ("공휴일 제외","공휴일 포함"):
+            c.execute("UPDATE rooms SET skip_holidays=? WHERE g=?",(int(cmd=="공휴일 제외"),g))
+            return skill(schedule_label(getroom(c,g)))
+        if cmd in ("금요일 공휴일 단축 켜기","금요일 공휴일 단축 끄기"):
+            c.execute("UPDATE rooms SET short_friday=? WHERE g=?",(int(cmd.endswith("켜기")),g))
+            return skill(schedule_label(getroom(c,g)))
         if cmd=="자동발송 시험":
             return skill("자동발송 API 시험을 요청했습니다.")
         if cmd=="새 투표":
@@ -158,7 +211,7 @@ def handle(c,g,u,content,t):
         if cmd in ("자동투표 시작","자동투표 중지"):
             enabled=cmd.endswith("시작")
             c.execute("UPDATE rooms SET enabled=? WHERE g=?",(int(enabled),g))
-            return skill("자동투표 활성화: 월~목 %s~%s (한국시간)"%(r["start"],r["stop"]) if enabled else "자동투표 중지")
+            return skill("자동투표 활성화: "+schedule_label(r) if enabled else "자동투표 중지")
         if cmd.startswith("제목 변경 "):
             title=cmd[len("제목 변경 "):].strip()
             if not 1<=len(title)<=50:
@@ -174,7 +227,7 @@ def handle(c,g,u,content,t):
         if cmd.startswith("시간 변경 "):
             times=cmd[len("시간 변경 "):].split()
             if len(times)!=2 or any(not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]",v) for v in times) or times[0]>=times[1]:
-                return skill("시간 변경 09:00 10:30 형식으로 입력하세요.")
+                return skill("시간 변경 10:00 17:30 형식으로 입력하세요.")
             c.execute("UPDATE rooms SET start=?,stop=? WHERE g=?",(*times,g))
             return skill("시간 변경 완료. 새 예약 시간에 새로운 투표가 자동 생성됩니다.")
         if not p:
@@ -184,7 +237,7 @@ def handle(c,g,u,content,t):
     if cmd=="투표":
         if not p:
             deadline=datetime.fromisoformat(day+"T"+r["stop"]).replace(tzinfo=KST)
-            if t>=deadline or t.strftime("%H:%M")<r["start"] or t.weekday()>3:
+            if t>=deadline or t.strftime("%H:%M")<r["start"] or not allowed_day(r,t.date()):
                 deadline=t+timedelta(hours=1)
             p=freshpoll(c,r,day,deadline,t)
         return results(c,p,t) if isclosed(p,t) else card(p)
@@ -287,7 +340,7 @@ async def tick():
             # time creates a separate reservation; changing only stop does not.
             reservation=day+"T"+r["start"]
             run=c.execute("SELECT poll_key FROM poll_runs WHERE g=? AND schedule=?",(g,reservation)).fetchone()
-            if t.weekday()<4 and r["start"]<=hhmm<r["stop"] and not run:
+            if allowed_day(r,t.date()) and r["start"]<=hhmm<r["stop"] and not run:
                 p=freshpoll(c,r,day,datetime.fromisoformat(day+"T"+r["stop"]).replace(tzinfo=KST),t)
                 c.execute("INSERT INTO poll_runs VALUES(?,?,?)",(g,reservation,p["day"]))
                 log.info("New scheduled poll created")
@@ -304,6 +357,10 @@ async def tick():
             elif not p["announced"]:
                 msg=card(p)
                 field="announced"
+            elif p["reminder_eligible"] and not p["reminded"] and timedelta(0)<datetime.fromisoformat(p["deadline"])-t<=timedelta(minutes=30):
+                remaining=int((datetime.fromisoformat(p["deadline"])-t).total_seconds()/60+0.999)
+                msg=skill("⏰ 투표 마감까지 약 %d분 남았습니다!\n아직 투표하지 않으신 분은 참석 또는 불참을 선택해 주세요.\n마감: %s"%(remaining,datetime.fromisoformat(p["deadline"]).strftime("%H:%M")))
+                field="reminded"
             else:
                 msg=None
             key=p["day"]
@@ -346,7 +403,7 @@ async def webhook(request: Request, background_tasks: BackgroundTasks):
 def bot_status():
     with closing(db()) as c:
         c.execute("SELECT 1 FROM rooms LIMIT 1")
-    return {"status":"online","version":"2.4","bot_token_configured":bool(os.getenv("BOT_TOKEN")),
+    return {"status":"online","version":"2.5","bot_token_configured":bool(os.getenv("BOT_TOKEN")),
             "webhook_secret_configured":bool(os.getenv("WEBHOOK_SECRET")),"database":"ready",
             "scheduler_running":not app.state.scheduler.done()}
 
