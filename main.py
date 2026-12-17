@@ -164,7 +164,14 @@ def results(c,p,t,page=1):
     lines.append("총 참여: %d명"%len(rows))
     if pages>1:
         lines.append("명단 %d/%d · 투표 현황 숫자 로 페이지 조회"%(page,pages))
-    return skill("\n".join(lines),mentions)
+    response=skill("\n".join(lines),mentions)
+    if not isclosed(p,t):
+        response["template"]["outputs"].append({"textCard": {
+            "title":"투표 참여",
+            "description":"현재 투표를 다시 열 수 있습니다.",
+            "buttons":[{"label":"투표하러가기","action":"message","messageText":"투표하러가기"}],
+            "buttonLayout":"vertical"}})
+    return response
 
 def handle(c,g,u,content,t):
     cmd=re.sub(r"^@\S+\s+","",content.strip()).strip()
@@ -220,7 +227,7 @@ def handle(c,g,u,content,t):
             return skill("제목 변경 완료. 다음 투표부터 적용됩니다.")
         if cmd.startswith("선택지 변경 "):
             opts=[x.strip() for x in cmd[len("선택지 변경 "):].split("|")]
-            if len(opts)!=2 or len(set(opts))!=2 or any(not 1<=len(x)<=14 for x in opts) or any(x in ("투표","투표 결과","투표 취소","설정","도움말","투표 마감","자동투표 시작","자동투표 중지") for x in opts):
+            if len(opts)!=2 or len(set(opts))!=2 or any(not 1<=len(x)<=14 for x in opts) or any(x in ("투표","투표 결과","투표 현황","투표하러가기","투표 취소","설정","도움말","투표 마감","자동투표 시작","자동투표 중지") for x in opts):
                 return skill("서로 다른 선택지 2개를 각각 1~14자로 입력하세요. 명령어는 제외합니다.")
             c.execute("UPDATE rooms SET opts=? WHERE g=?",(json.dumps(opts,ensure_ascii=False),g))
             return skill("선택지 변경 완료. 다음 투표부터 적용됩니다.")
@@ -234,6 +241,10 @@ def handle(c,g,u,content,t):
             return skill("오늘 생성된 투표가 없습니다.")
         c.execute("UPDATE polls SET closed=1,final_sent=1 WHERE g=? AND day=?",(g,p["day"]))
         return results(c,bykey(c,g,p["day"]),t)
+    if cmd=="투표하러가기":
+        if not p:
+            return skill("오늘 생성된 투표가 없습니다.")
+        return results(c,p,t) if isclosed(p,t) else card(p)
     if cmd=="투표":
         if not p:
             deadline=datetime.fromisoformat(day+"T"+r["stop"]).replace(tzinfo=KST)
@@ -403,7 +414,7 @@ async def webhook(request: Request, background_tasks: BackgroundTasks):
 def bot_status():
     with closing(db()) as c:
         c.execute("SELECT 1 FROM rooms LIMIT 1")
-    return {"status":"online","version":"2.5","bot_token_configured":bool(os.getenv("BOT_TOKEN")),
+    return {"status":"online","version":"2.6","bot_token_configured":bool(os.getenv("BOT_TOKEN")),
             "webhook_secret_configured":bool(os.getenv("WEBHOOK_SECRET")),"database":"ready",
             "scheduler_running":not app.state.scheduler.done()}
 
